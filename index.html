@@ -2646,23 +2646,16 @@
           });
         }
 
-        for (let frameIdx = 0; frameIdx < totalFrames; frameIdx++) {
-          if (state.exportCancelled) { videoEncoder.close(); return; }
-          const t = frameIdx / FPS;
-
-          let acc = 0;
-          for (let i = 0; i < state.mediaItems.length; i++) {
-            const item = state.mediaItems[i];
-            const d = getClipDuration(item);
-            const isActive = (t >= acc && t < acc + d) || (i === state.mediaItems.length - 1 && t >= acc);
-            if (isActive && item.type === 'video' && item.videoEl) {
-              const localT = Math.max(0, t - acc);
-              const targetSrcT = Math.min(item.trimEnd, item.trimStart + localT * item.speed);
-              await seekVideoAccurate(item.videoEl, targetSrcT);
-            }
-            acc += d;
+        function updateExportProgress(frameIdx) {
+          if (frameIdx % 5 === 0 || frameIdx >= totalFrames - 1) {
+            const pct = Math.min(100, Math.round(((frameIdx + 1) / totalFrames) * 100));
+            bar.style.width = `${pct}%`;
+            pctText.textContent = `${pct}%`;
+            statusText.textContent = `正在渲染 ${resLabel} 影格 (${Math.min(frameIdx + 1, totalFrames)} / ${totalFrames})...`;
           }
+        }
 
+        async function encodeOneFrame(frameIdx, t) {
           renderFrameAtTime(exportCtx, W, H, t);
           const frame = new VideoFrame(exportCanvas, {
             timestamp: Math.round((frameIdx / FPS) * 1_000_000),
@@ -2670,17 +2663,129 @@
           });
           videoEncoder.encode(frame, { keyFrame: frameIdx % 60 === 0 });
           frame.close();
-
           while (videoEncoder.encodeQueueSize > 8) {
-            await new Promise(r => setTimeout(r, 10));
+            await new Promise(r => setTimeout(r, 8));
           }
+          updateExportProgress(frameIdx);
+        }
 
-          if (frameIdx % 5 === 0 || frameIdx === totalFrames - 1) {
-            const pct = Math.round(((frameIdx + 1) / totalFrames) * 100);
-            bar.style.width = `${pct}%`;
-            pctText.textContent = `${pct}%`;
-            statusText.textContent = `正在渲染 ${resLabel} 影格 (${frameIdx + 1} / ${totalFrames})...`;
-            await new Promise(r => setTimeout(r, 0));
+        // Build clip ranges so video clips can stream sequentially instead of seeking 5,000+ times!
+        const clipRanges = [];
+        let accStart = 0;
+        for (let i = 0; i < state.mediaItems.length; i++) {
+          const item = state.mediaItems[i];
+          const d = getClipDuration(item);
+          const isLast = i === state.mediaItems.length - 1;
+          const endT = isLast ? Math.max(accStart + d, totalDuration) : (accStart + d);
+          clipRanges.push({ item, idx: i, startT: accStart, endT });
+          accStart += d;
+        }
+
+        let currentFrameIdx = 0;
+
+        if (clipRanges.length === 0) {
+          // Audio-only fallback
+          for (; currentFrameIdx < totalFrames; currentFrameIdx++) {
+            if (state.exportCancelled) { videoEncoder.close(); return; }
+            await encodeOneFrame(currentFrameIdx, currentFrameIdx / FPS);
+            if (currentFrameIdx % 10 === 0) await new Promise(r => setTimeout(r, 0));
+          }
+        } else {
+          for (const range of clipRanges) {
+            if (state.exportCancelled) { videoEncoder.close(); return; }
+            const { item, startT, endT } = range;
+            const rangeEndFrame = range.idx === clipRanges.length - 1
+              ? totalFrames
+              : Math.min(totalFrames, Math.round(endT * FPS));
+
+            if (item.type === 'video' && item.videoEl && typeof item.videoEl.requestVideoFrameCallback === 'function') {
+              // Fast sequential playback-driven capture (avoids 50x slow GOP re-seeking on mobile)
+              const v = item.videoEl;
+              v.muted = true;
+              await seekVideoAccurate(v, item.trimStart || 0);
+              const playRate = Math.min(1.5, Math.max(0.5, item.speed || 1));
+              v.playbackRate = playRate;
+
+              await new Promise((resolveClip) => {
+                let finished = false;
+                let stallTimer = null;
+
+                const finishClip = () => {
+                  if (finished) return;
+                  finished = true;
+                  clearTimeout(stallTimer);
+                  v.pause();
+                  v.removeEventListener('ended', onEnded);
+                  resolveClip();
+                };
+
+                const resetStall = () => {
+                  clearTimeout(stallTimer);
+                  stallTimer = setTimeout(finishClip, 4000);
+                };
+
+                const onEnded = () => finishClip();
+                v.addEventListener('ended', onEnded, { once: true });
+                resetStall();
+
+                const onVideoFrame = async (now, metadata) => {
+                  if (finished || state.exportCancelled) { finishClip(); return; }
+                  resetStall();
+                  const mediaTime = metadata.mediaTime;
+                  const localT = Math.max(0, (mediaTime - (item.trimStart || 0)) / (item.speed || 1));
+                  const timelineT = startT + localT;
+
+                  while (currentFrameIdx < rangeEndFrame && (currentFrameIdx / FPS) <= timelineT + 0.001) {
+                    if (state.exportCancelled) { finishClip(); return; }
+                    renderFrameAtTime(exportCtx, W, H, currentFrameIdx / FPS);
+                    const frame = new VideoFrame(exportCanvas, {
+                      timestamp: Math.round((currentFrameIdx / FPS) * 1_000_000),
+                      duration: Math.round(1_000_000 / FPS)
+                    });
+                    videoEncoder.encode(frame, { keyFrame: currentFrameIdx % 60 === 0 });
+                    frame.close();
+                    updateExportProgress(currentFrameIdx);
+                    currentFrameIdx++;
+                  }
+
+                  if (videoEncoder.encodeQueueSize > 6) {
+                    v.playbackRate = 0.25;
+                  } else if (v.playbackRate !== playRate) {
+                    v.playbackRate = playRate;
+                  }
+
+                  if (currentFrameIdx >= rangeEndFrame || mediaTime >= (item.trimEnd || v.duration) - 0.02) {
+                    finishClip();
+                    return;
+                  }
+                  v.requestVideoFrameCallback(onVideoFrame);
+                };
+
+                v.requestVideoFrameCallback(onVideoFrame);
+                v.play().catch(() => finishClip());
+              });
+
+              // Fill any trailing frames of this clip (e.g. if music is longer than video)
+              while (currentFrameIdx < rangeEndFrame) {
+                if (state.exportCancelled) { videoEncoder.close(); return; }
+                await encodeOneFrame(currentFrameIdx, currentFrameIdx / FPS);
+                currentFrameIdx++;
+                if (currentFrameIdx % 10 === 0) await new Promise(r => setTimeout(r, 0));
+              }
+            } else {
+              // Photo clip or fallback seek for browsers without requestVideoFrameCallback
+              for (; currentFrameIdx < rangeEndFrame; currentFrameIdx++) {
+                if (state.exportCancelled) { videoEncoder.close(); return; }
+                const t = currentFrameIdx / FPS;
+                if (item.type === 'video' && item.videoEl) {
+                  const localT = Math.max(0, t - startT);
+                  const targetSrcT = Math.min(item.trimEnd, item.trimStart + localT * item.speed);
+                  await seekVideoAccurate(item.videoEl, targetSrcT);
+                }
+                await encodeOneFrame(currentFrameIdx, t);
+                if (currentFrameIdx % 5 === 0) await new Promise(r => setTimeout(r, 0));
+              }
+            }
           }
         }
 

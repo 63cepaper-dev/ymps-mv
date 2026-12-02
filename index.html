@@ -2524,21 +2524,92 @@
         const videoAudioTracks = [];
         const tempAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
         let clipAcc = 0;
+        async function extractVideoAudioViaRecorder(item, audioCtx) {
+          if (audioCtx.state === 'suspended') {
+            try { await audioCtx.resume(); } catch (e) {}
+          }
+          const av = document.createElement('video');
+          av.src = item.url;
+          av.playsInline = true;
+          av.muted = false;
+          av.preload = 'auto';
+          await new Promise((res) => {
+            const t = setTimeout(res, 3000);
+            av.onloadedmetadata = () => { clearTimeout(t); res(); };
+            av.onerror = () => { clearTimeout(t); res(); };
+          });
+          const tStart = item.trimStart || 0;
+          const tEnd = Math.min(av.duration || item.originalDuration, item.trimEnd || av.duration || item.originalDuration);
+          if (tEnd <= tStart + 0.05) return null;
+
+          av.currentTime = tStart;
+          await new Promise((res) => {
+            const t = setTimeout(res, 1000);
+            av.onseeked = () => { clearTimeout(t); res(); };
+          });
+
+          const srcNode = audioCtx.createMediaElementSource(av);
+          const destNode = audioCtx.createMediaStreamDestination();
+          srcNode.connect(destNode);
+
+          const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+            ? 'audio/webm;codecs=opus'
+            : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '');
+          const rec = mime ? new MediaRecorder(destNode.stream, { mimeType: mime }) : new MediaRecorder(destNode.stream);
+          const chunks = [];
+          rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+
+          const recDone = new Promise((res) => { rec.onstop = res; });
+          rec.start(200);
+          await av.play();
+
+          await new Promise((res) => {
+            const poll = setInterval(() => {
+              if (state.exportCancelled || av.ended || av.currentTime >= tEnd - 0.03) {
+                clearInterval(poll);
+                res();
+              } else {
+                const pct = Math.min(99, Math.round(((av.currentTime - tStart) / Math.max(0.1, tEnd - tStart)) * 100));
+                statusText.textContent = `正在擷取短片音訊軌 (${pct}%)...`;
+              }
+            }, 150);
+          });
+
+          av.pause();
+          if (rec.state !== 'inactive') rec.stop();
+          await recDone;
+          try { srcNode.disconnect(); } catch (e) {}
+
+          const recBlob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+          if (recBlob.size < 100) return null;
+          return await audioCtx.decodeAudioData(await recBlob.arrayBuffer());
+        }
+
         for (const item of state.mediaItems) {
           const clipDur = getClipDuration(item);
           if (item.type === 'video' && item.volume > 0 && item.file) {
+            let decoded = null;
+            let trimmedAlready = false;
             try {
               const ab = await item.file.arrayBuffer();
-              const decoded = await tempAudioCtx.decodeAudioData(ab);
+              decoded = await tempAudioCtx.decodeAudioData(ab.slice(0));
+            } catch (e) {
+              try {
+                statusText.textContent = '正在擷取短片音訊軌...';
+                decoded = await extractVideoAudioViaRecorder(item, tempAudioCtx);
+                trimmedAlready = true;
+              } catch (e2) {}
+            }
+            if (decoded) {
               videoAudioTracks.push({
                 buffer: decoded,
                 when: clipAcc,
-                offset: item.trimStart || 0,
-                duration: Math.max(0.1, (item.trimEnd || decoded.duration) - (item.trimStart || 0)),
+                offset: trimmedAlready ? 0 : (item.trimStart || 0),
+                duration: trimmedAlready ? decoded.duration : Math.max(0.1, (item.trimEnd || decoded.duration) - (item.trimStart || 0)),
                 speed: item.speed || 1,
                 gain: item.volume / 100
               });
-            } catch (e) {}
+            }
           }
           clipAcc += clipDur;
         }

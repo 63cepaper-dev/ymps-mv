@@ -39,7 +39,7 @@
 <body class="min-h-screen flex flex-col">
 
   <!-- Hidden DOM Pool so Mobile Browsers Never Suspend Video Decoding -->
-  <div id="hiddenVideoPool" style="position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;z-index:-1;overflow:hidden;"></div>
+  <div id="hiddenVideoPool" style="position:fixed;right:0;bottom:0;width:16px;height:16px;opacity:0.01;pointer-events:none;z-index:0;overflow:hidden;"></div>
 
   <!-- LINE In-App Browser Overlay -->
   <div id="lineOverlay" class="hidden fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md flex flex-col items-center justify-center p-6 text-center">
@@ -658,24 +658,28 @@
       autosaveTimer = setTimeout(saveProjectToDB, 600);
     }
 
+    async function toStorableBlob(file) {
+      if (!file) return null;
+      if (file.size > 180 * 1024 * 1024) return null; // Skip >180MB to avoid OOM on mobile
+      try {
+        const buf = await file.arrayBuffer();
+        return new Blob([buf], { type: file.type || 'application/octet-stream' });
+      } catch (e) {
+        return file;
+      }
+    }
+
     async function saveProjectToDB() {
       try {
         const db = await openDB();
-        const payload = {
-          aspectRatio: state.aspectRatio,
-          transition: state.transition,
-          photoFit: state.photoFit,
-          style: state.style,
-          lyrics: state.lyrics,
-          syncIndex: state.syncIndex,
-          musicVolume: state.music.volume,
-          musicFile: state.music.file || null,
-          musicName: state.music.name || '',
-          mediaItems: state.mediaItems.map(m => ({
+        const storableMusic = state.music.file ? await toStorableBlob(state.music.file) : null;
+        const storableMedia = [];
+        for (const m of state.mediaItems) {
+          storableMedia.push({
             id: m.id,
             type: m.type,
             name: m.name,
-            file: m.file || null,
+            file: await toStorableBlob(m.file),
             duration: m.duration,
             motion: m.motion,
             focalPoint: m.focalPoint,
@@ -684,7 +688,20 @@
             trimEnd: m.trimEnd,
             speed: m.speed,
             volume: m.volume
-          })),
+          });
+        }
+        const payload = {
+          aspectRatio: state.aspectRatio,
+          exportFps: state.exportFps,
+          transition: state.transition,
+          photoFit: state.photoFit,
+          style: state.style,
+          lyrics: state.lyrics,
+          syncIndex: state.syncIndex,
+          musicVolume: state.music.volume,
+          musicFile: storableMusic,
+          musicName: state.music.name || '',
+          mediaItems: storableMedia,
           savedAt: Date.now()
         };
         try {
@@ -731,9 +748,13 @@
           await loadMusicFile(data.musicFile, true);
         }
 
+        let skippedLargeFiles = [];
         if (Array.isArray(data.mediaItems) && data.mediaItems.length > 0) {
           for (const saved of data.mediaItems) {
-            if (!saved.file) continue;
+            if (!saved.file) {
+              skippedLargeFiles.push(saved.name || '大型影片');
+              continue;
+            }
             const url = URL.createObjectURL(saved.file);
             if (saved.type === 'video') {
               const item = await loadAsVideoItem(saved.file, url);
@@ -772,7 +793,9 @@
         updateSyncConsole();
         updateTimelineUI();
         renderPreviewNow();
-        if (data.mediaItems?.length || data.musicFile || data.lyrics?.length) {
+        if (skippedLargeFiles.length > 0) {
+          showToast(`已恢復字幕與設定，請重新上傳大檔案：${skippedLargeFiles.join(', ')}`, 'info');
+        } else if (data.mediaItems?.length || data.musicFile || data.lyrics?.length) {
           showToast('已自動恢復上次編輯進度！', 'success');
         }
       } catch (e) {}
@@ -2721,7 +2744,7 @@
 
                 const resetStall = () => {
                   clearTimeout(stallTimer);
-                  stallTimer = setTimeout(finishClip, 4000);
+                  stallTimer = setTimeout(finishClip, 1500);
                 };
 
                 const onEnded = () => finishClip();
@@ -2765,12 +2788,16 @@
                 v.play().catch(() => finishClip());
               });
 
-              // Fill any trailing frames of this clip (e.g. if music is longer than video)
+              // If rVFC stopped early or stalled, accurately seek each remaining frame so video NEVER freezes!
               while (currentFrameIdx < rangeEndFrame) {
                 if (state.exportCancelled) { videoEncoder.close(); return; }
-                await encodeOneFrame(currentFrameIdx, currentFrameIdx / FPS);
+                const t = currentFrameIdx / FPS;
+                const localT = Math.max(0, t - startT);
+                const targetSrcT = Math.min(item.trimEnd, item.trimStart + localT * item.speed);
+                await seekVideoAccurate(v, targetSrcT);
+                await encodeOneFrame(currentFrameIdx, t);
                 currentFrameIdx++;
-                if (currentFrameIdx % 10 === 0) await new Promise(r => setTimeout(r, 0));
+                if (currentFrameIdx % 5 === 0) await new Promise(r => setTimeout(r, 0));
               }
             } else {
               // Photo clip or fallback seek for browsers without requestVideoFrameCallback

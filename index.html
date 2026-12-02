@@ -39,7 +39,7 @@
 <body class="min-h-screen flex flex-col">
 
   <!-- Hidden DOM Pool so Mobile Browsers Never Suspend Video Decoding -->
-  <div id="hiddenVideoPool" style="position:fixed;right:0;bottom:0;width:16px;height:16px;opacity:0.01;pointer-events:none;z-index:0;overflow:hidden;"></div>
+  <div id="hiddenVideoPool" style="position:fixed;left:0;top:0;width:64px;height:64px;opacity:0.05;pointer-events:none;z-index:0;overflow:hidden;"></div>
 
   <!-- LINE In-App Browser Overlay -->
   <div id="lineOverlay" class="hidden fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md flex flex-col items-center justify-center p-6 text-center">
@@ -2367,9 +2367,9 @@
         for (const item of state.mediaItems) {
           const d = getClipDuration(item);
           if (state.playback.currentTime >= acc && state.playback.currentTime < acc + d) {
-            if (item.type === 'video' && item.videoEl && !item.videoEl.paused && !item.videoEl.seeking) {
+            if (item.type === 'video' && item.videoEl && !item.videoEl.paused && !item.videoEl.seeking && item.videoEl.readyState >= 3) {
               const vTime = acc + (item.videoEl.currentTime - item.trimStart) / (item.speed || 1);
-              if (isFinite(vTime) && Math.abs(vTime - state.playback.currentTime) < 0.8) {
+              if (isFinite(vTime) && vTime > state.playback.currentTime && Math.abs(vTime - state.playback.currentTime) < 0.8) {
                 state.playback.currentTime = vTime;
                 syncedToVideo = true;
               }
